@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>C4I Tactical COP Visualizer</title>
+  <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
+  <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/milsymbol@2.0.0/dist/milsymbol.js"></script>
+  <script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js"></script>
+  <style>
+    body { margin: 0; background: #090d16; color: #00ffcc; font-family: 'Courier New', monospace; overflow: hidden; }
+    #map { width: 100vw; height: 100vh; }
+    #hud {
+      position: absolute; top: 16px; left: 16px; z-index: 10;
+      background: rgba(9, 13, 22, 0.85); border: 1px solid #00ffcc;
+      padding: 14px; border-radius: 4px; width: 320px; pointer-events: auto;
+    }
+    .status-ok { color: #00ff66; }
+    .status-jam { color: #ff3355; animation: blink 0.6s infinite; }
+    @keyframes blink { 50% { opacity: 0.3; } }
+    .track-row { font-size: 12px; border-bottom: 1px solid #1e2d4a; padding: 6px 0; cursor: pointer; }
+    .track-row:hover { background: rgba(0, 255, 204, 0.15); }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div style="font-weight:bold; font-size:14px; border-bottom:1px solid #00ffcc; padding-bottom:6px;">
+      C4I INTEGRATED COP // LINK-16
+    </div>
+    <div id="selected-info" style="font-size:12px; margin:8px 0; color:#ffcc00;">
+      [TARGET]: ユニットをクリックして選択 (右クリックで移動指令)
+    </div>
+    <div id="track-list"></div>
+  </div>
+  <div id="map"></div>
+
+  <script>
+    const map = new maplibregl.Map({
+      container: 'map',
+      style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      center: [135.24, 34.44],
+      zoom: 10
+    });
+
+    const markers = new Map();
+    let selectedId = null;
+    const ws = new WebSocket('ws://localhost:8080/ws');
+
+    map.on('load', () => {
+      // 1. レーダー索敵範囲＆ジャミング干渉エリア用レイヤー
+      map.addSource('sensor-zones', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      map.addLayer({
+        id: 'sensor-fill', type: 'fill', source: 'sensor-zones',
+        paint: {
+          'fill-color': ['case', ['==', ['get', 'affiliation'], 'JAMMER'], '#ff0044', '#00e5ff'],
+          'fill-opacity': 0.12
+        }
+      });
+      map.addLayer({
+        id: 'sensor-border', type: 'line', source: 'sensor-zones',
+        paint: {
+          'line-color': ['case', ['==', ['get', 'affiliation'], 'JAMMER'], '#ff0044', '#00e5ff'],
+          'line-width': 1.5, 'line-dasharray': [2, 2]
+        }
+      });
+
+      // 2. データリンク通信網（トポロジー線）用レイヤー
+      map.addSource('datalink-edges', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      map.addLayer({
+        id: 'datalink-lines', type: 'line', source: 'datalink-edges',
+        paint: {
+          'line-color': ['case', ['<', ['get', 'quality'], 60], '#ffaa00', '#00ff88'],
+          'line-width': 2
+        }
+      });
+
+      // 3. 航跡（移動トレイル）用レイヤー
+      map.addSource('track-trails', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      map.addLayer({
+        id: 'trails-line', type: 'line', source: 'track-trails',
+        paint: { 'line-color': '#4da6ff', 'line-width': 1.5, 'line-opacity': 0.6 }
+      });
+    });
+
+    // 右クリックで選択中の味方ユニットへ移動指令
+    map.on('contextmenu', (e) => {
+      if (!selectedId) return;
+      ws.send(JSON.stringify({
+        type: 'COMMAND',
+        payload: { target_id: selectedId, dest_lat: e.lngLat.lat, dest_lon: e.lngLat.lng }
+      }));
+    });
+
+    ws.onmessage = (event) => {
+      const frame = JSON.parse(event.data);
+      renderFrame(frame);
+    };
+
+    function renderFrame(frame) {
+      const trackMap = new Map();
+      const zoneFeatures = [];
+      const trailFeatures = [];
+      const listEl = document.getElementById('track-list');
+      listEl.innerHTML = '';
+
+      frame.tracks.forEach(t => {
+        trackMap.set(t.id, t);
+
+        // HUDリスト更新
+        const row = document.createElement('div');
+        row.className = 'track-row';
+        const statusHtml = t.jammed
+          ? `<span class="status-jam">[JAMMED ${t.signal_qual}%]</span>`
+          : `<span class="status-ok">[LINK ${t.signal_qual}%]</span>`;
+        row.innerHTML = `<b>${t.callsign}</b> ${statusHtml}<br>HDG:${Math.round(t.heading)}° SPD:${Math.round(t.speed)}m/s`;
+        row.onclick = () => {
+          selectedId = t.id;
+          document.getElementById('selected-info').innerText = `[LOCKED]: ${t.callsign} (右クリックで移動指令)`;
+        };
+        listEl.appendChild(row);
+
+        // 戦術シンボルマーカー更新
+        const symSvg = new ms.Symbol(t.sidc, {
+          size: 30, uniqueDesignation: t.callsign, direction: t.heading
+        }).asSVG();
+
+        if (markers.has(t.id)) {
+          const m = markers.get(t.id);
+          m.setLngLat([t.lon, t.lat]);
+          m.getElement().innerHTML = symSvg;
+        } else {
+          const el = document.createElement('div');
+          el.innerHTML = symSvg;
+          el.style.cursor = 'pointer';
+          el.onclick = (e) => {
+            e.stopPropagation();
+            selectedId = t.id;
+            document.getElementById('selected-info').innerText = `[LOCKED]: ${t.callsign}`;
+          };
+          const m = new maplibregl.Marker({ element: el }).setLngLat([t.lon, t.lat]).addTo(map);
+          markers.set(t.id, m);
+        }
+
+        // センサー範囲・ジャミング範囲の円ポリゴン生成
+        if (t.sensor_range > 0) {
+          const circle = turf.circle([t.lon, t.lat], t.sensor_range / 1000, { steps: 48, units: 'kilometers' });
+          circle.properties = { affiliation: t.affiliation };
+          zoneFeatures.push(circle);
+        }
+
+        // 航跡ポリライン生成
+        if (t.history && t.history.length > 1) {
+          trailFeatures.push({
+            type: 'Feature',
+            geometry: { type: 'LineString', coordinates: t.history }
+          });
+        }
+      });
+
+      // データリンク通信網のGeoJSON更新
+      const linkFeatures = (frame.links || []).map(l => {
+        const from = trackMap.get(l.from_id);
+        const to = trackMap.get(l.to_id);
+        if (!from || !to) return null;
+        return {
+          type: 'Feature',
+          properties: { quality: l.quality },
+          geometry: { type: 'LineString', coordinates: [[from.lon, from.lat], [to.lon, to.lat]] }
+        };
+      }).filter(Boolean);
+
+      if (map.getSource('sensor-zones')) {
+        map.getSource('sensor-zones').setData({ type: 'FeatureCollection', features: zoneFeatures });
+        map.getSource('datalink-edges').setData({ type: 'FeatureCollection', features: linkFeatures });
+        map.getSource('track-trails').setData({ type: 'FeatureCollection', features: trailFeatures });
+      }
+    }
+  </script>
+</body>
+</html>
